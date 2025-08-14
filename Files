@@ -1,0 +1,187 @@
+<?php
+// # Credits : @Aboutrowdy
+
+$BOT_KEY = '8254797050:AAGAzvoujV4nh-QgxVLh7Is6H_ddk5wKNCk';
+$TG_API = "https://api.telegram.org/bot$BOT_KEY/";
+$DATA_FILE = 'data_store.txt';
+
+// Input JSON decode
+$raw = file_get_contents("php://input");
+$update = json_decode($raw, true);
+
+if (!empty($update['message'])) {
+    $msg = $update['message'];
+
+    if (!empty($msg['document']) || !empty($msg['photo']) || !empty($msg['video']) || !empty($msg['audio']) || !empty($msg['sticker'])) {
+        processUpload($msg);
+    } elseif (!empty($msg['text'])) {
+        processText($msg);
+    }
+}
+
+// # Credits : @Aboutrowdy
+
+function processUpload($msg) {
+    global $TG_API;
+    $cid = $msg['chat']['id'];
+
+    // Handle all content types generically
+    $content = null;
+    $kind = null;
+    $label = null;
+
+    if (isset($msg['document'])) {
+        $content = $msg['document'];
+        $kind = 'document';
+        $label = $content['file_name'] ?? "file_" . uniqid();
+    } elseif (isset($msg['photo'])) {
+        $content = end($msg['photo']);
+        $kind = 'photo';
+        $label = "img_" . uniqid() . ".jpg";
+    } elseif (isset($msg['video'])) {
+        $content = $msg['video'];
+        $kind = 'video';
+        $label = $content['file_name'] ?? "vid_" . uniqid() . ".mp4";
+    } elseif (isset($msg['audio'])) {
+        $content = $msg['audio'];
+        $kind = 'audio';
+        $label = $content['file_name'] ?? "audio_" . uniqid();
+    } elseif (isset($msg['sticker'])) {
+        $content = $msg['sticker'];
+        $kind = 'sticker';
+        $label = "sticker_" . uniqid() . ".webp";
+    }
+
+    $fid = $content['file_id'] ?? "";
+    $cap = $msg['caption'] ?? "";
+
+    $session = getOrInitSession($cid);
+    addFileToSession($session, $fid, $label, $kind, $cap);
+
+    $out = "File received! After sending all files, reply with /done to get your shareable link.";
+    apiSend($TG_API, "sendMessage", ["chat_id" => $cid, "text" => $out]);
+}
+
+function processText($msg) {
+    global $TG_API;
+
+    $cid = $msg['chat']['id'];
+    $txt = $msg['text'];
+
+    if ($txt == '/start') {
+        apiSend($TG_API, "sendMessage", [
+            "chat_id" => $cid,
+            "text" => "Welcome! Just send your files here. When finished, type /done."
+        ]);
+    } elseif (strpos($txt, '/start ') === 0) {
+        $session = trim(substr($txt, 7));
+        fetchFilesBySession($cid, $session);
+    } elseif ($txt == '/done') {
+        $session = closeSession($cid);
+        if ($session) {
+            $botName = "YOURBOTUSERNAME";
+            $share = "https://t.me/$botName?start=$session";
+            apiSend($TG_API, "sendMessage", [
+                "chat_id" => $cid,
+                "text" => "Here is your access link: $share\n\n# Credits : @Aboutrowdy"
+            ]);
+        }
+    }
+}
+
+// # Credits : @Aboutrowdy
+
+function getOrInitSession($cid) {
+    global $DATA_FILE;
+    $db = file_exists($DATA_FILE) ? json_decode(file_get_contents($DATA_FILE), true) : [];
+
+    // Look for open session
+    foreach ($db as $sess) {
+        if ($sess['chat'] == $cid && $sess['status'] == 'active') {
+            return $sess['session'];
+        }
+    }
+
+    // Make new session
+    $newsess = uniqid();
+    $db[] = [
+        "session" => $newsess,
+        "chat" => $cid,
+        "status" => "active",
+        "files" => []
+    ];
+    file_put_contents($DATA_FILE, json_encode($db));
+    return $newsess;
+}
+
+function addFileToSession($session, $fid, $label, $kind, $cap) {
+    global $DATA_FILE;
+    $db = file_exists($DATA_FILE) ? json_decode(file_get_contents($DATA_FILE), true) : [];
+
+    foreach ($db as &$sess) {
+        if ($sess['session'] == $session) {
+            $sess['files'][] = [
+                "file_id" => $fid,
+                "file_name" => $label,
+                "type" => $kind,
+                "caption" => $cap
+            ];
+            break;
+        }
+    }
+    file_put_contents($DATA_FILE, json_encode($db));
+}
+
+function closeSession($cid) {
+    global $DATA_FILE;
+    $db = file_exists($DATA_FILE) ? json_decode(file_get_contents($DATA_FILE), true) : [];
+
+    foreach ($db as &$sess) {
+        if ($sess['chat'] == $cid && $sess['status'] == 'active') {
+            $sess['status'] = 'closed';
+            file_put_contents($DATA_FILE, json_encode($db));
+            return $sess['session'];
+        }
+    }
+    return false;
+}
+
+function fetchFilesBySession($cid, $session) {
+    global $DATA_FILE, $TG_API;
+    $db = file_exists($DATA_FILE) ? json_decode(file_get_contents($DATA_FILE), true) : [];
+
+    foreach ($db as $sess) {
+        if ($sess['session'] == $session) {
+            foreach ($sess['files'] as $file) {
+                $params = [
+                    "chat_id" => $cid,
+                    $file['type'] => $file['file_id']
+                ];
+                if (!empty($file['caption'])) $params['caption'] = $file['caption'];
+                apiSend($TG_API, "send" . ucfirst($file['type']), $params);
+            }
+            return;
+        }
+    }
+    apiSend($TG_API, "sendMessage", [
+        "chat_id" => $cid,
+        "text" => "Invalid or expired link."
+    ]);
+}
+
+// Helper function for Telegram API calls
+function apiSend($base, $method, $params) {
+    $url = $base . $method;
+    $options = [
+        "http" => [
+            "header"  => "Content-type: application/x-www-form-urlencoded\r\n",
+            "method"  => "POST",
+            "content" => http_build_query($params)
+        ]
+    ];
+    $ctx  = stream_context_create($options);
+    file_get_contents($url, false, $ctx);
+}
+
+// # Credits : @Aboutrowdy
+?>
